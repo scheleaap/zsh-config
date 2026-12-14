@@ -10,7 +10,8 @@
 #   │   └── <file>        worktrees. Names must not clash with tracked paths.
 #   ├── main/             Worktree on branch main, tracking origin/main. Made
 #   │                     by wt-clone; update it with `git pull`.
-#   ├── <name>/           Worktree on branch <name>, based on origin/main but
+#   ├── <name>/           Worktree on branch <name> (`/` becomes `-` in the
+#   │                     directory name), based on origin/main but
 #   │                     without upstream; the first `git push` creates and
 #   │                     tracks origin/<name> (push.autoSetupRemote).
 #   │   ├── <file> -> ../.shared/<file>   Symlink made by wt-create.
@@ -128,16 +129,17 @@ wt-clone() {
 
 # Creates a worktree with a new branch based on the latest origin/main.
 #
-# Usage: wt-create <name>. <name> must be a valid, unused branch name without
-# slashes. Fails before making changes if `.shared` contains a non-regular file
-# or a file whose name is tracked by origin/main. If linking fails, the
-# worktree and branch are rolled back. On success, changes into the worktree.
+# Usage: wt-create <name>. <name> must be a valid, unused branch name; its
+# directory is <name> with `/` replaced by `-` (feature/x -> feature-x). Fails
+# before making changes if `.shared` contains a non-regular file or a file
+# whose name is tracked by origin/main. If linking fails, the worktree and
+# branch are rolled back. On success, changes into the worktree.
 wt-create() {
   local root
   root="$(_wt-root)" || return 1
 
   ( builtin cd -q -- "$root" && _wt-create "$@" ) || return
-  builtin cd -- "$root/$1"
+  builtin cd -- "$root/${1//\//-}"
 }
 
 # Does the work of wt-create; must run in the repository directory.
@@ -162,7 +164,7 @@ _wt-create() {
     return 1
   fi
 
-  if [[ -z "$name" || "$name" == "." || "$name" == ".." || "$name" == */* ]]; then
+  if [[ -z "$name" || "$name" == "." || "$name" == ".." ]]; then
     echo "Error: Invalid worktree name: '$name'." >&2
     return 1
   fi
@@ -172,8 +174,10 @@ _wt-create() {
     return 1
   fi
 
-  if [[ -e "$name" || -L "$name" ]]; then
-    echo "Error: '$name' already exists." >&2
+  local dir="${name//\//-}"
+
+  if [[ -e "$dir" || -L "$dir" ]]; then
+    echo "Error: '$dir' already exists." >&2
     return 1
   fi
 
@@ -228,7 +232,7 @@ _wt-create() {
     fi
   done
 
-  local worktree="$PWD/$name"
+  local worktree="$PWD/$dir"
 
   # Create a new branch and worktree from the latest origin/main. --no-track
   # keeps origin/main from becoming the branch's upstream.
@@ -293,8 +297,9 @@ _wt-create() {
 
 # Changes the current directory to an existing worktree, e.g. `wt-switch main`.
 #
-# Usage: wt-switch <name>. Fails if the worktree does not exist or is not
-# registered with `.bare`.
+# Usage: wt-switch <name>, where <name> is a branch (feature/x) or directory
+# (feature-x) name. Fails if the worktree does not exist or is not registered
+# with `.bare`.
 wt-switch() {
   if (( $# != 1 )); then
     echo "Usage: wt-switch <name>" >&2
@@ -304,9 +309,9 @@ wt-switch() {
   local name="$1"
   local root
   root="$(_wt-root)" || return 1
-  local worktree="$root/$name"
+  local worktree="$root/${name//\//-}"
 
-  if [[ -z "$name" || "$name" == "." || "$name" == ".." || "$name" == */* ]]; then
+  if [[ -z "$name" || "$name" == "." || "$name" == ".." ]]; then
     echo "Error: Invalid worktree name: '$name'." >&2
     return 1
   fi
@@ -333,8 +338,9 @@ wt-switch() {
 # worktree's resolved absolute path. Requires a clean worktree (shared symlinks
 # excepted) whose branch <name> is fully contained in origin/main or in
 # origin/<name> (i.e. pushed; covers squash and rebase merges). Fetches origin
-# first, without pruning, so origin/<name> survives the remote deleting it. Also fails if a shared symlink is missing, points elsewhere, or
-# is tracked by Git, since wt-delete removes these symlinks explicitly.
+# # first, without pruning, so origin/<name> survives the remote deleting it.
+# Also fails if a shared symlink is missing, points elsewhere, or is tracked by
+# Git, since wt-delete removes these symlinks explicitly.
 _wt-check-deletable() {
   local name="$1"
   local worktree="$2"
@@ -432,7 +438,9 @@ _wt-check-deletable() {
 
 # Removes a worktree and its branch.
 #
-# Usage: wt-delete [--force] <name>. The worktree must be on branch <name>.
+# Usage: wt-delete [--force] <name>, where <name> is a branch (feature/x) or
+# directory (feature-x) name. The worktree's checked-out branch must map to
+# that directory; that branch is the one deleted.
 # Without --force, refuses to delete anything unless _wt-check-deletable
 # passes, so no work can be lost; it then removes the shared symlinks, the
 # worktree and the branch. With --force, skips those checks and discards
@@ -463,7 +471,8 @@ _wt-delete() {
   local name="$1"
   local bare=".bare"
   local shared=".shared"
-  local worktree="$PWD/$name"
+  local dir="${name//\//-}"
+  local worktree="$PWD/$dir"
 
   # Validate repository structure.
   if [[ ! -d "$bare" ||
@@ -478,7 +487,7 @@ _wt-delete() {
   fi
 
   # Validate worktree name.
-  if [[ -z "$name" || "$name" == "." || "$name" == ".." || "$name" == */* ]]; then
+  if [[ -z "$name" || "$name" == "." || "$name" == ".." ]]; then
     echo "Error: Invalid worktree name: '$name'." >&2
     return 1
   fi
@@ -511,10 +520,13 @@ _wt-delete() {
   local branch
   branch="$(git -C "$worktree" branch --show-current)" || return 1
 
-  if [[ "$branch" != "$name" ]]; then
-    echo "Error: Worktree '$name' is on branch '$branch', expected '$name'." >&2
+  if [[ -z "$branch" || "${branch//\//-}" != "$dir" ]]; then
+    echo "Error: Worktree '$dir' is on branch '$branch', which does not map to it." >&2
     return 1
   fi
+
+  # From here on, act on the actual branch (e.g. feature/x for feature-x).
+  name="$branch"
 
   local -a remove_options
   remove_options=()
