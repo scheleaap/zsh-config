@@ -1,7 +1,8 @@
 # Directory structure
 #
-# wt-clone creates the layout below; all other functions must be run from the
-# repository directory (<repo>/) and take a worktree name as argument.
+# wt-clone creates the layout below; all other functions can be run from
+# anywhere inside it (<repo>/ or any worktree) and take a worktree name as
+# argument.
 #
 #   <repo>/
 #   ├── .bare/            Bare clone; holds all branches and worktree metadata.
@@ -9,13 +10,35 @@
 #   │   └── <file>        worktrees. Names must not clash with tracked paths.
 #   ├── main/             Worktree on branch main, tracking origin/main. Made
 #   │                     by wt-clone; update it with `git pull`.
-#   ├── <name>/           Worktree on branch <name>, based on origin/main.
+#   ├── <name>/           Worktree on branch <name>, based on origin/main but
+#   │                     without upstream; the first `git push` creates and
+#   │                     tracks origin/<name> (push.autoSetupRemote).
 #   │   ├── <file> -> ../.shared/<file>   Symlink made by wt-create.
 #   │   └── ...           Checked-out files.
 #   └── <name>/           One directory per worktree.
 #
-# Lifecycle: wt-clone once, then per task wt-create, wt-exec (e.g. to open an
-# editor) and wt-delete.
+# Lifecycle: wt-clone once, then per task wt-create, wt-switch between
+# worktrees as needed, and wt-delete.
+
+# Prints the repository directory (the one holding a bare `.bare`) that
+# contains the current directory, searching upwards from $PWD.
+_wt-root() {
+  local dir="${PWD:A}"
+
+  while true; do
+    if [[ -d "$dir/.bare" &&
+          "$(git -C "$dir/.bare" rev-parse --is-bare-repository 2>/dev/null)" == true ]]; then
+      print -r -- "$dir"
+      return 0
+    fi
+
+    [[ "$dir" == / ]] && break
+    dir="${dir:h}"
+  done
+
+  echo "Error: Not inside a wt-clone repository (no .bare found)." >&2
+  return 1
+}
 
 # Clones a repository into a new directory laid out for worktree-based work.
 #
@@ -68,6 +91,13 @@ wt-clone() {
     return 1
   fi
 
+  # Lets the first `git push` of a new branch create and track origin/<name>.
+  if ! git -C "$repo_name/.bare" config push.autoSetupRemote true; then
+    echo "Error: Could not configure push.autoSetupRemote." >&2
+    echo "Repository left at '$repo_name' for inspection." >&2
+    return 1
+  fi
+
   if ! git -C "$repo_name/.bare" fetch origin; then
     echo "Error: Could not fetch remote branches." >&2
     echo "Repository left at '$repo_name' for inspection." >&2
@@ -101,8 +131,17 @@ wt-clone() {
 # Usage: wt-create <name>. <name> must be a valid, unused branch name without
 # slashes. Fails before making changes if `.shared` contains a non-regular file
 # or a file whose name is tracked by origin/main. If linking fails, the
-# worktree and branch are rolled back.
+# worktree and branch are rolled back. On success, changes into the worktree.
 wt-create() {
+  local root
+  root="$(_wt-root)" || return 1
+
+  ( builtin cd -q -- "$root" && _wt-create "$@" ) || return
+  builtin cd -- "$root/$1"
+}
+
+# Does the work of wt-create; must run in the repository directory.
+_wt-create() {
   if (( $# != 1 )); then
     echo "Usage: wt-create <name>" >&2
     return 1
@@ -145,7 +184,9 @@ wt-create() {
 
   echo "Fetching origin/main..."
 
-  if ! git -C "$bare" fetch origin main --prune; then
+  # No --prune: wt-delete relies on cached origin/<name> refs of branches
+  # that the remote deleted after merging.
+  if ! git -C "$bare" fetch origin main; then
     echo "Error: Could not fetch origin/main." >&2
     return 1
   fi
@@ -189,8 +230,10 @@ wt-create() {
 
   local worktree="$PWD/$name"
 
-  # Create a new branch and worktree from the latest origin/main.
+  # Create a new branch and worktree from the latest origin/main. --no-track
+  # keeps origin/main from becoming the branch's upstream.
   if ! git -C "$bare" worktree add \
+    --no-track \
     -b "$name" \
     "$worktree" \
     origin/main; then
@@ -248,30 +291,23 @@ wt-create() {
   echo "  Base:      origin/main"
 }
 
-# Runs a command inside an existing worktree.
+# Changes the current directory to an existing worktree, e.g. `wt-switch main`.
 #
-# Usage: wt-exec <name> <command> [<arg>...], e.g. `wt-exec foo code .` or
-# `wt-exec foo ls -al`. Runs the command in a subshell whose working directory
-# is the worktree and returns its exit status. Fails if the worktree does not
-# exist or is not registered with `.bare`.
-wt-exec() {
-  if (( $# < 2 )); then
-    echo "Usage: wt-exec <name> <command> [<arg>...]" >&2
+# Usage: wt-switch <name>. Fails if the worktree does not exist or is not
+# registered with `.bare`.
+wt-switch() {
+  if (( $# != 1 )); then
+    echo "Usage: wt-switch <name>" >&2
     return 1
   fi
 
   local name="$1"
-  shift
-  local bare=".bare"
-  local worktree="$PWD/$name"
+  local root
+  root="$(_wt-root)" || return 1
+  local worktree="$root/$name"
 
   if [[ -z "$name" || "$name" == "." || "$name" == ".." || "$name" == */* ]]; then
-    echo "Error: Invalid worktree name: '$name'" >&2
-    return 1
-  fi
-
-  if [[ ! -d "$bare" || "$(git -C "$bare" rev-parse --is-bare-repository 2>/dev/null)" != true ]]; then
-    echo "Error: No bare Git repository found at .bare" >&2
+    echo "Error: Invalid worktree name: '$name'." >&2
     return 1
   fi
 
@@ -280,23 +316,24 @@ wt-exec() {
     return 1
   fi
 
-  worktree="$(cd "$worktree" && pwd -P)" || return 1
+  worktree="${worktree:A}"
 
-  if ! git -C "$bare" worktree list --porcelain |
+  if ! git -C "$root/.bare" worktree list --porcelain |
     grep -Fxq "worktree $worktree"; then
     echo "Error: '$name' does not belong to .bare." >&2
     return 1
   fi
 
-  (cd "$worktree" && "$@")
+  builtin cd -- "$worktree"
 }
 
 # Fails unless a worktree can be deleted without losing work.
 #
 # Usage: _wt-check-deletable <name> <worktree>, where <worktree> is the
 # worktree's resolved absolute path. Requires a clean worktree (shared symlinks
-# excepted) whose branch <name> is fully contained in origin/main, which it
-# fetches first. Also fails if a shared symlink is missing, points elsewhere, or
+# excepted) whose branch <name> is fully contained in origin/main or in
+# origin/<name> (i.e. pushed; covers squash and rebase merges). Fetches origin
+# first, without pruning, so origin/<name> survives the remote deleting it. Also fails if a shared symlink is missing, points elsewhere, or
 # is tracked by Git, since wt-delete removes these symlinks explicitly.
 _wt-check-deletable() {
   local name="$1"
@@ -364,11 +401,11 @@ _wt-check-deletable() {
     return 1
   fi
 
-  # Refresh origin/main before checking published commits.
-  echo "Fetching origin/main..."
+  # Refresh remote-tracking branches before checking published commits.
+  echo "Fetching origin..."
 
-  if ! git -C "$bare" fetch origin main; then
-    echo "Error: Could not fetch origin/main." >&2
+  if ! git -C "$bare" fetch origin; then
+    echo "Error: Could not fetch origin." >&2
     return 1
   fi
 
@@ -381,9 +418,13 @@ _wt-check-deletable() {
   # Protect unpublished commits.
   if ! git -C "$bare" merge-base --is-ancestor \
     "refs/heads/$name" \
-    refs/remotes/origin/main; then
+    refs/remotes/origin/main &&
+     ! { git -C "$bare" show-ref --verify --quiet "refs/remotes/origin/$name" &&
+         git -C "$bare" merge-base --is-ancestor \
+           "refs/heads/$name" \
+           "refs/remotes/origin/$name"; }; then
 
-    echo "Error: Branch '$name' contains commits not present in origin/main." >&2
+    echo "Error: Branch '$name' contains commits not in origin/main or origin/$name." >&2
     echo "Push them first, or use 'wt-delete --force $name' to discard them." >&2
     return 1
   fi
@@ -395,8 +436,18 @@ _wt-check-deletable() {
 # Without --force, refuses to delete anything unless _wt-check-deletable
 # passes, so no work can be lost; it then removes the shared symlinks, the
 # worktree and the branch. With --force, skips those checks and discards
-# uncommitted changes, untracked files and unpublished commits.
+# uncommitted changes, untracked files and unpublished commits. If the current
+# directory was inside the deleted worktree, changes to the repository directory.
 wt-delete() {
+  local root
+  root="$(_wt-root)" || return 1
+
+  ( builtin cd -q -- "$root" && _wt-delete "$@" ) || return
+  [[ -d "$PWD" ]] || builtin cd -- "$root"
+}
+
+# Does the work of wt-delete; must run in the repository directory.
+_wt-delete() {
   local force=false
 
   if [[ "$1" == --force ]]; then
